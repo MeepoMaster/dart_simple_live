@@ -1,0 +1,156 @@
+name: Sync and build TV APK
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 * * * *'
+concurrency:
+  group: sync-tv-master
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  sync:
+    if: github.repository == 'MeepoMaster/dart_simple_live' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.sync.outputs.sha }}
+      head: ${{ steps.sync.outputs.head }}
+      build: ${{ steps.sync.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          fetch-tags: false
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/SlotSun/dart_simple_live.git refs/heads/master
+          sha=$(git rev-parse FETCH_HEAD)
+          if ! git merge-base --is-ancestor "$sha" HEAD; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git merge --no-ff --no-commit "$sha" || {
+              git diff --name-only --diff-filter=U | grep '^\.github/workflows/' || exit 1
+            }
+            # Do not import upstream automation into the signing repository.
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+            git commit -m "Sync SlotSun/dart_simple_live ${sha:0:12} (keep local workflows)"
+            git push origin HEAD:master
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if gh release view "tv-$sha" --json assets,isDraft --jq 'select(.isDraft == false) | [.assets[].name] | contains(["app-armeabi-v7a-release.apk","app-arm64-v8a-release.apk","SHA256SUMS"])' | grep -qx true; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: SlotSun/dart_simple_live
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: simple_live_tv_app/pubspec.yaml
+      - name: Build TV with disposable key
+        working-directory: simple_live_tv_app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          keytool -genkeypair -alias temp -keyalg RSA -keysize 2048 -validity 2 -dname CN=Temporary -keystore "$RUNNER_TEMP/temp.jks" -storepass temporary -keypass temporary
+          printf 'storeFile=%s/temp.jks\nstorePassword=temporary\nkeyAlias=temp\nkeyPassword=temporary\n' "$RUNNER_TEMP" > android/key.properties
+          flutter build apk --release --no-pub --split-per-abi --target-platform android-arm,android-arm64
+          for abi in armeabi-v7a arm64-v8a; do test -s "build/app/outputs/flutter-apk/app-$abi-release.apk"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-intermediate
+          retention-days: 1
+          path: |
+            simple_live_tv_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            simple_live_tv_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          if-no-files-found: error
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: tv-signing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tv-intermediate
+          path: input
+      - name: Sign and validate TV APKs
+        env:
+          B64: ${{ secrets.TV_KEYSTORE_BASE64 }}
+          PASS: ${{ secrets.TV_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          mkdir dist
+          printf '%s' "$B64" | base64 -d > "$RUNNER_TEMP/tv.p12"
+          unset B64
+          for abi in armeabi-v7a arm64-v8a; do
+            apk="app-$abi-release.apk"
+            "$tools/apksigner" sign --ks "$RUNNER_TEMP/tv.p12" --ks-type PKCS12 --ks-pass env:PASS --key-pass env:PASS --v1-signing-enabled true --v2-signing-enabled true --out "dist/$apk" "input/$apk"
+          done
+          unset PASS
+          cd dist
+          for abi in armeabi-v7a arm64-v8a; do
+            apk="app-$abi-release.apk"
+            "$tools/apksigner" verify -v --print-certs "$apk" > "$RUNNER_TEMP/verify"
+            grep -Fx 'Signer #1 certificate SHA-256 digest: 46df081bf2dbb75affbc3499fa69fa41df6db5746bc2eca3659d19f00f02e6cc' "$RUNNER_TEMP/verify"
+            "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+            grep -F "package: name='com.xycz.simple_live_tv'" "$RUNNER_TEMP/badging"
+            grep '^native-code:' "$RUNNER_TEMP/badging"
+            unzip -Z1 "$apk" | grep -Fx "lib/$abi/libflutter.so"
+            test "$(unzip -Z1 "$apk" | awk -F/ '/^lib\/[^/]+\/.*\.so$/ {print $2}' | sort -u)" = "$abi"
+          done
+          sha256sum *.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-signed
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS
+          if-no-files-found: error
+  publish:
+    needs: [sync, sign]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tv-signed
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.sync.outputs.sha }}
+          TARGET: ${{ needs.sync.outputs.head }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          tag="tv-$SHA"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$TARGET" --draft --title "Simple Live TV · ${SHA:0:10}" --notes "Android TV | armeabi-v7a: ARM 32-bit | arm64-v8a: ARM 64-bit. Unofficial self-signed build. Source (GPL-3.0): https://github.com/SlotSun/dart_simple_live/tree/$SHA"
+          fi
+          gh release upload "$tag" app-armeabi-v7a-release.apk app-arm64-v8a-release.apk SHA256SUMS --clobber
+          gh release edit "$tag" --draft=false --latest
